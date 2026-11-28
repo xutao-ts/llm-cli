@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import time
 import uuid
 
 from .client import ChatResult, LLMClient, Message, Usage
@@ -100,6 +101,7 @@ def stream_reply(
     model = ""
     finish_reason: str | None = None
     usage = Usage()
+    provider_request_id = ""
     reasoning_started = False
     content_started = False
 
@@ -115,6 +117,8 @@ def stream_reply(
             finish_reason = chunk.finish_reason
         if chunk.usage is not None:
             usage = chunk.usage
+        if chunk.request_id:
+            provider_request_id = chunk.request_id
 
         if raw:
             print(json.dumps(chunk.raw, ensure_ascii=False))
@@ -141,8 +145,16 @@ def stream_reply(
         finish_reason=finish_reason,
         usage=usage,
         reasoning="".join(reasoning_pieces),
+        request_id=provider_request_id,
         raw={"chunks": raw_chunks},
     )
+
+
+def _truncate(text: str, limit: int = 500) -> str:
+    """截断过长的响应体，避免日志被单条错误撑爆。"""
+    if len(text) <= limit:
+        return text
+    return text[:limit] + f"...（已截断，共 {len(text)} 字符）"
 
 
 def run_turn(
@@ -151,8 +163,21 @@ def run_turn(
     args: argparse.Namespace,
     logger,
     request_id: str,
+    turn: int = 1,
 ) -> ChatResult | None:
-    """执行一轮请求并打印结果；请求失败返回 ``None``。"""
+    """执行一轮请求、打印结果并记录日志；请求失败返回 ``None``。"""
+    started = time.perf_counter()
+    logger.info(
+        "[%s] turn=%d 请求开始 base_url=%s model=%s stream=%s thinking=%s messages=%d",
+        request_id,
+        turn,
+        client.base_url,
+        client.model,
+        args.stream,
+        args.thinking or "default",
+        len(messages),
+    )
+
     try:
         if args.stream:
             result = stream_reply(
@@ -162,14 +187,46 @@ def run_turn(
                 thinking=args.thinking,
                 show_reasoning=args.show_reasoning,
             )
-            if not args.raw:
-                print(format_summary(result))
-            return result
-
-        result = client.chat(messages, thinking=args.thinking)
+        else:
+            result = client.chat(messages, thinking=args.thinking)
     except RuntimeError as exc:
-        logger.error("[%s] %s", request_id, exc)
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        status = getattr(exc, "status_code", None)
+        body = getattr(exc, "body", "")
+        provider_request_id = getattr(exc, "request_id", "")
+        logger.error(
+            "[%s] turn=%d 调用失败 status=%s request_id=%s elapsed_ms=%d error=%s%s",
+            request_id,
+            turn,
+            status if status is not None else "-",
+            provider_request_id or "-",
+            elapsed_ms,
+            exc,
+            f" body={_truncate(body)}" if body else "",
+        )
         return None
+
+    usage = result.usage
+    logger.info(
+        "[%s] turn=%d 回复完成 status=200 request_id=%s model=%s finish=%s elapsed_ms=%d "
+        "tokens=prompt:%d/completion:%d/total:%d/reasoning:%d content=%s",
+        request_id,
+        turn,
+        result.request_id or "-",
+        result.model or client.model,
+        result.finish_reason or "-",
+        int((time.perf_counter() - started) * 1000),
+        usage.prompt_tokens,
+        usage.completion_tokens,
+        usage.total_tokens,
+        usage.reasoning_tokens,
+        result.content,
+    )
+
+    if args.stream:
+        if not args.raw:
+            print(format_summary(result))
+        return result
 
     if args.raw:
         print(json.dumps(result.raw, ensure_ascii=False, indent=2))
@@ -207,14 +264,15 @@ def chat_loop(
             break
         if text == "/clear":
             history.clear()
+            logger.info("[%s] turn=%d 已清空对话上下文", request_id, turn)
             print("已清空对话上下文。")
             continue
 
         history.append(Message(role="user", content=text))
         turn += 1
-        logger.info("[%s] 第 %d 轮提问：%s", request_id, turn, text)
+        logger.info("[%s] turn=%d 提问：%s", request_id, turn, text)
 
-        result = run_turn(client, history, args, logger, request_id)
+        result = run_turn(client, history, args, logger, request_id, turn=turn)
         if result is None:
             # 失败的一轮不进入上下文，避免污染后续对话
             history.pop()
@@ -228,7 +286,10 @@ def chat_loop(
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     settings = Settings.load()
-    logger = setup_logger("DEBUG" if args.debug else settings.log_level)
+    logger = setup_logger(
+        "DEBUG" if args.debug else settings.log_level,
+        settings.log_file,
+    )
     request_id = uuid.uuid4().hex[:8]
 
     if not settings.api_key:
@@ -245,10 +306,19 @@ def main(argv: list[str] | None = None) -> int:
         timeout=settings.timeout,
     )
 
+    logger.info(
+        "[%s] 会话开始 mode=%s base_url=%s model=%s log_file=%s",
+        request_id,
+        "chat" if args.question is None else "single",
+        client.base_url,
+        client.model,
+        settings.log_file or "-",
+    )
+
     if args.question is None:
         return chat_loop(client, args, logger, request_id)
 
-    logger.info("[%s] 已接收问题：%s", request_id, args.question)
+    logger.info("[%s] turn=1 提问：%s", request_id, args.question)
     result = run_turn(
         client,
         [Message(role="user", content=args.question)],

@@ -231,10 +231,23 @@ Token 用量：输入 31 / 输出 60 / 合计 91（其中推理 23）
 
 ## 配置说明
 
-- 配置项见 `.env.example`：`LLM_API_KEY`、`LLM_BASE_URL`、`LLM_MODEL`、`LLM_TIMEOUT`、`LLM_LOG_LEVEL`。
+- 配置项见 `.env.example`：`LLM_API_KEY`、`LLM_BASE_URL`、`LLM_MODEL`、`LLM_TIMEOUT`、`LLM_LOG_LEVEL`、`LLM_LOG_FILE`。
 - 敏感信息（API Key）只通过环境变量或本地 `.env` 提供，`.env` 已被 `.gitignore` 忽略，不提交仓库。
 - `config/config.example.toml` 是非敏感配置的结构示例；真实配置不入库。
 - 支持 OpenAI 兼容协议的服务（DeepSeek、火山方舟、阿里云百炼、本地 vLLM/Ollama 等）替换 `LLM_BASE_URL` 与 `LLM_MODEL` 即可。
+
+## 日志
+
+- 完整的请求/回复流程只写入日志文件，默认路径 `logs/llm_cli.log`（相对当前工作目录），目录不存在会自动创建；stderr 仅输出 WARNING 及以上（错误），不干扰 CLI 正常输出。
+- 按大小轮转：单文件 5MB，保留 5 个历史文件（`llm_cli.log.1` ~ `llm_cli.log.5`）。
+- 路径通过 `LLM_LOG_FILE` 配置，设为空字符串则只输出到 stderr。
+- 级别通过 `LLM_LOG_LEVEL` 配置，`--debug` 会临时提升为 DEBUG。
+- `logs/` 与 `*.log` 已在 `.gitignore` 中，不会提交仓库。
+- 记录内容（同一进程共用 8 位会话 ID，每轮带 `turn=N`）：
+  - 会话开始：模式（single/chat）、`base_url`、模型、日志文件路径；
+  - 每轮提问：提问原文、请求参数（stream/thinking/消息条数）；
+  - 回复完成：状态码 200、厂商侧 `request_id`（响应头 `x-request-id` / `x-tt-logid` 等）、模型、`finish_reason`、耗时、token 用量（含推理）、回复全文；
+  - 调用失败：HTTP 状态码、厂商侧 `request_id`、耗时、错误信息、响应体（超过 500 字符截断）。
 
 ## 开发约定
 

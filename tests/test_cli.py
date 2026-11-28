@@ -2,11 +2,33 @@
 
 from __future__ import annotations
 
+import logging
 import re
 
+import pytest
+
 from llm_cli import cli
-from llm_cli.client import ChatResult, Message, StreamChunk, Usage
+from llm_cli.client import ChatResult, LLMRequestError, Message, StreamChunk, Usage
 from llm_cli.config import Settings
+
+
+@pytest.fixture(autouse=True)
+def _silence_file_logging(monkeypatch):
+    """单测只输出到 stderr，避免在仓库里生成 logs/ 文件。"""
+
+    def _setup(level: str = "INFO", log_file: str | None = None):
+        logger = logging.getLogger("llm_cli")
+        for handler in list(logger.handlers):
+            logger.removeHandler(handler)
+            handler.close()
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter("%(message)s"))
+        logger.addHandler(handler)
+        logger.setLevel(level.upper())
+        logger.propagate = False
+        return logger
+
+    monkeypatch.setattr(cli, "setup_logger", _setup)
 
 
 def _settings(api_key: str | None) -> Settings:
@@ -175,6 +197,7 @@ def test_cli_logs_carry_request_id(monkeypatch):
         model="m",
         finish_reason="stop",
         usage=Usage(),
+        request_id="req-abc",
         raw={},
     )
     records: list[str] = []
@@ -192,8 +215,72 @@ def test_cli_logs_carry_request_id(monkeypatch):
 
     cli.main(["你好"])
     joined = "\n".join(records)
-    # 日志中应出现形如 [7d1c18af] 的 8 位十六进制请求标识
+    # 日志中应出现形如 [7d1c18af] 的 8 位十六进制会话标识
     assert re.search(r"\[[0-9a-f]{8}\]", joined)
+    assert "turn=1 提问：你好" in joined
+    assert "turn=1 请求开始" in joined
+    assert "turn=1 回复完成" in joined
+    assert "status=200" in joined
+    assert "request_id=req-abc" in joined
+    assert "content=hi" in joined
+
+
+def test_cli_logs_status_and_body_on_failure(monkeypatch):
+    records: list[str] = []
+
+    class RecordingLogger:
+        def info(self, msg: str, *args):
+            records.append(msg % args)
+
+        def error(self, msg: str, *args):
+            records.append(msg % args)
+
+    def _fail(self, messages, thinking=None):
+        raise LLMRequestError(
+            "模型接口返回 401：bad key",
+            status_code=401,
+            body='{"error": "bad key"}',
+            request_id="req-401",
+        )
+
+    monkeypatch.setattr(cli.Settings, "load", _stub_load("sk-test"))
+    monkeypatch.setattr(cli.LLMClient, "chat", _fail)
+    monkeypatch.setattr(cli, "setup_logger", lambda *_a, **_k: RecordingLogger())
+
+    assert cli.main(["你好"]) == 1
+    joined = "\n".join(records)
+    assert "turn=1 调用失败 status=401" in joined
+    assert "request_id=req-401" in joined
+    assert 'body={"error": "bad key"}' in joined
+    assert "模型接口返回 401" in joined
+
+
+def test_cli_chat_mode_logs_turn_numbers(monkeypatch):
+    records: list[str] = []
+
+    class RecordingLogger:
+        def info(self, msg: str, *args):
+            records.append(msg % args)
+
+        def error(self, msg: str, *args):
+            records.append(msg % args)
+
+    def fake_chat(self, messages, thinking=None):
+        return ChatResult(content="好的", model="m", finish_reason="stop", usage=Usage(), raw={})
+
+    inputs = iter(["第一问", "第二问", "/exit"])
+    monkeypatch.setattr(cli.Settings, "load", _stub_load("sk-test"))
+    monkeypatch.setattr(cli.LLMClient, "chat", fake_chat)
+    monkeypatch.setattr(cli, "setup_logger", lambda *_a, **_k: RecordingLogger())
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(inputs))
+
+    assert cli.main([]) == 0
+    joined = "\n".join(records)
+    assert "会话开始 mode=chat" in joined
+    assert "turn=1 提问：第一问" in joined
+    assert "turn=2 提问：第二问" in joined
+    assert "turn=2 回复完成" in joined
+    assert "content=好的" in joined
 
 
 def test_cli_stream_prints_incrementally(capsys, monkeypatch):

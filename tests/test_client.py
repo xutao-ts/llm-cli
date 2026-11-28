@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
+
 from llm_cli import client as client_module
 from llm_cli.client import (
     LLMClient,
+    LLMRequestError,
     Message,
     _build_payload,
     _parse_response,
@@ -122,6 +125,8 @@ def test_chat_stream_yields_deltas_and_usage(monkeypatch):
     ]
 
     class FakeResponse:
+        headers = {"x-request-id": "req-stream"}
+
         def __enter__(self):
             return self
 
@@ -142,3 +147,59 @@ def test_chat_stream_yields_deltas_and_usage(monkeypatch):
     assert "".join(c.delta for c in chunks) == "你好"
     assert chunks[-2].finish_reason == "stop"
     assert chunks[-1].usage.total_tokens == 5
+    assert chunks[0].request_id == "req-stream"
+
+
+def test_chat_extracts_provider_request_id(monkeypatch):
+    class FakeResponse:
+        status_code = 200
+        text = ""
+        headers = {"x-request-id": "req-abc"}
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return _sample_response()
+
+    monkeypatch.setattr(client_module.httpx, "post", lambda *args, **kwargs: FakeResponse())
+    client = LLMClient(
+        api_key="sk-test",
+        base_url="https://example.com/v1",
+        model="m",
+        timeout=5.0,
+    )
+
+    result = client.chat([Message(role="user", content="hi")])
+
+    assert result.request_id == "req-abc"
+
+
+def test_chat_error_carries_status_and_body(monkeypatch):
+    class FakeResponse:
+        status_code = 401
+        text = '{"error": "bad key"}'
+        headers = {"x-request-id": "req-401"}
+
+        def raise_for_status(self):
+            raise client_module.httpx.HTTPStatusError(
+                "401 Unauthorized",
+                request=client_module.httpx.Request("POST", "https://example.com/v1/chat"),
+                response=self,
+            )
+
+    monkeypatch.setattr(client_module.httpx, "post", lambda *args, **kwargs: FakeResponse())
+    client = LLMClient(
+        api_key="sk-test",
+        base_url="https://example.com/v1",
+        model="m",
+        timeout=5.0,
+    )
+
+    with pytest.raises(LLMRequestError) as excinfo:
+        client.chat([Message(role="user", content="hi")])
+
+    assert excinfo.value.status_code == 401
+    assert excinfo.value.body == '{"error": "bad key"}'
+    assert excinfo.value.request_id == "req-401"
+    assert "401" in str(excinfo.value)

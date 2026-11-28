@@ -23,6 +23,7 @@ class Settings:
     model: str
     timeout: float
     log_level: str
+    log_file: str = "logs/llm_cli.log"
 
     @classmethod
     def load(cls, config_path: Path | None = None) -> Settings:
@@ -38,4 +39,5 @@ class Settings:
             model=os.getenv("LLM_MODEL", "gpt-4o-mini"),
             timeout=float(os.getenv("LLM_TIMEOUT", "30")),
             log_level=os.getenv("LLM_LOG_LEVEL", "INFO"),
+            log_file=os.getenv("LLM_LOG_FILE", "logs/llm_cli.log"),
         )
